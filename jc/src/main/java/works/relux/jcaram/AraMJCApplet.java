@@ -9,6 +9,9 @@ import org.globalplatform.Application;
 /** Java Card APDU adapter for the bounded ARA-M implementation. */
 public final class AraMJCApplet extends Applet implements Application {
 
+    private static final byte CLA_GP_STORE_DATA_PLAIN = (byte) 0x80;
+    private static final byte CLA_GP_STORE_DATA_SECURE = (byte) 0x84;
+
     private static final byte INS_GET_DATA = (byte) 0xCA;
     private static final byte INS_STORE_DATA = (byte) 0xE2;
 
@@ -17,6 +20,9 @@ public final class AraMJCApplet extends Applet implements Application {
     private static final byte P2_GET_NEXT = (byte) 0x60;
     private static final byte P1_GET_REFRESH_TAG = (byte) 0xDF;
     private static final byte P2_GET_REFRESH_TAG = (byte) 0x20;
+
+    private static final byte P1_STORE_LAST_BER_TLV_BLOCK = (byte) 0x90;
+    private static final byte P2_STORE_FIRST_BLOCK = (byte) 0x00;
 
     private static final short MAX_RESPONSE_LENGTH = (short) 256;
 
@@ -179,12 +185,23 @@ public final class AraMJCApplet extends Applet implements Application {
     /**
      * Receives authenticated STORE DATA from the Security Domain personalization flow.
      *
-     * <p>The Security Domain forwards only the STORE DATA command data field: {@code data}
-     * may be the underlying APDU buffer, with {@code offset} at the first data byte and
-     * {@code length} equal to Lc. Physically confirmed on CARD#5, whose SD passes
-     * {@code offset == ISO7816.OFFSET_CDATA}. The APDU header (CLA/INS/P1/P2/Lc) is
-     * consumed by the SD and is never visible here, so block-chaining P1 cannot be
-     * checked; a fragment of a chained command fails command-DO parsing without mutation.
+     * <p>Real GlobalPlatform Security Domains deliver {@code Application.processData} in one of
+     * two mutually unambiguous layouts:
+     * <ul>
+     *   <li><b>Full STORE DATA APDU (GP 2.1.1 / 2.2, observed on NovaCard rev-1 COS):</b>
+     *       {@code [offset, offset + length)} starts with {@code CLA} ({@code 0x80} or
+     *       {@code 0x84}), followed by {@code INS=0xE2}, {@code P1=0x90}, {@code P2=0x00},
+     *       {@code Lc} ({@code 1..0x7F}), and exactly {@code Lc} bytes of command DO
+     *       ({@code F0}/{@code F1}). The 5-byte header is validated strictly and stripped once.
+     *   <li><b>Direct command data field (GP 2.3 / CARD#5 rev-0 COS):</b>
+     *       {@code [offset, offset + length)} starts directly at the command DO
+     *       ({@code F0}/{@code F1}) with {@code length} equal to {@code Lc} ({@code 1..0x7F}),
+     *       typically with {@code offset == ISO7816.OFFSET_CDATA}.
+     * </ul>
+     *
+     * <p>The method operates exclusively on the caller-supplied {@code data} slice and never
+     * invokes {@code APDU.getCurrentAPDUBuffer()}, preserving strict JC 3.0.5 JCRE firewall
+     * compatibility while the Security Domain is the selected applet.
      */
     @Override
     public void processData(byte[] data, short offset, short length) {
@@ -193,16 +210,41 @@ public final class AraMJCApplet extends Applet implements Application {
 
     static void storePersonalizationData(
             AraMApplet logic, byte[] data, short offset, short length) {
-        if (offset < (short) 0
+        if (data == null
+                || offset < (short) 0
                 || length < (short) 1
                 || (short) (offset + length) < offset
                 || (short) (offset + length) > (short) data.length) {
             ISOException.throwIt(ISO7816.SW_WRONG_LENGTH);
         }
-        if (length > MAX_STORE_DATA_FIELD_LENGTH) {
+
+        short payloadOffset = offset;
+        short payloadLength = length;
+        byte firstByte = data[offset];
+        if (firstByte == CLA_GP_STORE_DATA_PLAIN || firstByte == CLA_GP_STORE_DATA_SECURE) {
+            if (length < ISO7816.OFFSET_CDATA) {
+                ISOException.throwIt(ISO7816.SW_WRONG_LENGTH);
+            }
+            if (data[(short) (offset + ISO7816.OFFSET_INS)] != INS_STORE_DATA) {
+                ISOException.throwIt(ISO7816.SW_INS_NOT_SUPPORTED);
+            }
+            if (data[(short) (offset + ISO7816.OFFSET_P1)] != P1_STORE_LAST_BER_TLV_BLOCK
+                    || data[(short) (offset + ISO7816.OFFSET_P2)] != P2_STORE_FIRST_BLOCK) {
+                ISOException.throwIt(ISO7816.SW_INCORRECT_P1P2);
+            }
+            short lc = (short) (data[(short) (offset + ISO7816.OFFSET_LC)] & (short) 0x00FF);
+            if (lc < (short) 1
+                    || lc > MAX_STORE_DATA_FIELD_LENGTH
+                    || (short) (ISO7816.OFFSET_CDATA + lc) != length) {
+                ISOException.throwIt(ISO7816.SW_WRONG_LENGTH);
+            }
+            payloadOffset = (short) (offset + ISO7816.OFFSET_CDATA);
+            payloadLength = lc;
+        } else if (length > MAX_STORE_DATA_FIELD_LENGTH) {
             ISOException.throwIt(ISO7816.SW_WRONG_LENGTH);
         }
-        logic.store(data, offset, length);
+
+        logic.store(data, payloadOffset, payloadLength);
     }
 
     private void processGetData(APDU apdu, byte[] buffer) {

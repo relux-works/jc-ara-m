@@ -449,16 +449,162 @@ final class AraMAppletTest {
     }
 
     @Test
-    void authenticatedCallbackRejectsFullApduFramingWithoutMutation() {
-        byte[] apdu = storeCommand(upsert(PERMISSIVE_ALLOW_REF_AR_DO));
+    void authenticatedCallbackAcceptsFullApduFramingWithPlainAndSecureCla() {
+        // NovaCard rev-1 COS (GP 2.1.1/2.2) passes processData(apduBuf, 0, 5 + Lc)
+        // with CLA 0x80 (unwrapped) or 0x84 (SM bit preserved), INS=E2, P1=90, P2=00.
+        byte[] firstApdu = storeCommand(0x80, upsert(SHA256_CERT_BOUND_ALLOW_REF_AR_DO));
+        byte[] apduBuf = new byte[261];
+        Arrays.fill(apduBuf, (byte) 0xA5);
+        System.arraycopy(firstApdu, 0, apduBuf, 0, firstApdu.length);
 
-        ISOException rejected =
-                assertThrows(
-                        ISOException.class,
-                        () -> application.processData(apdu, (short) 0, (short) apdu.length));
+        application.processData(apduBuf, (short) 0, (short) firstApdu.length);
+        assertArrayEquals(allRules(SHA256_CERT_BOUND_ALLOW_REF_AR_DO), getAllRules());
 
-        assertEquals(0x6981, rejected.getReason() & 0xFFFF);
-        assertArrayEquals(allRules(), getAllRules());
+        byte[] secondApdu = storeCommand(0x84, upsert(OTHER_APP_ALLOW_REF_AR_DO));
+        application.processData(secondApdu, (short) 0, (short) secondApdu.length);
+        assertArrayEquals(
+                allRules(SHA256_CERT_BOUND_ALLOW_REF_AR_DO, OTHER_APP_ALLOW_REF_AR_DO),
+                getAllRules());
+
+        // Non-zero offset with full-APDU framing (F1 delete by exact REF-DO).
+        byte[] deleteApdu = storeCommand(0x84, deleteByRefDo(refDoOf(OTHER_APP_ALLOW_REF_AR_DO)));
+        byte[] padded = new byte[deleteApdu.length + 6];
+        Arrays.fill(padded, (byte) 0x5A);
+        System.arraycopy(deleteApdu, 0, padded, 3, deleteApdu.length);
+        application.processData(padded, (short) 3, (short) deleteApdu.length);
+        assertArrayEquals(allRules(SHA256_CERT_BOUND_ALLOW_REF_AR_DO), getAllRules());
+
+        // Delete-all via full-APDU framing (CLA=0x80) clears the catalog cleanly.
+        byte[] deleteAllApdu = storeCommand(0x80, deleteAll());
+        application.processData(deleteAllApdu, (short) 0, (short) deleteAllApdu.length);
+        assertArrayEquals(hex("FF4000"), getAllRules());
+    }
+
+    @Test
+    void authenticatedCallbackAcceptsMaxRulePayloadInsideFullApduFraming() {
+        // 96-byte REF-AR-DO + 2-byte F0 header = 98-byte Lc (103-byte full APDU).
+        byte[] aid = new byte[12];
+        aid[0] = (byte) 0xF0;
+        byte[] apduFilter = new byte[40];
+        byte[] maxRule =
+                ruleWithArDoValue(
+                        aid, SHA256_CERT_HASH, tlv((byte) 0xD0, apduFilter));
+        assertEquals(AraMApplet.MAX_REF_AR_DO_LENGTH, maxRule.length);
+
+        byte[] fullApdu = storeCommand(0x84, upsert(maxRule));
+        assertEquals(5 + 2 + AraMApplet.MAX_REF_AR_DO_LENGTH, fullApdu.length);
+        application.processData(fullApdu, (short) 0, (short) fullApdu.length);
+
+        assertArrayEquals(allRules(maxRule), getAllRules());
+    }
+
+    @Test
+    void authenticatedCallbackInterleavesFullApduAndDirectDataFieldFraming() {
+        byte[] fullApdu = storeCommand(0x84, upsert(PERMISSIVE_ALLOW_REF_AR_DO));
+        application.processData(fullApdu, (short) 0, (short) fullApdu.length);
+
+        byte[] directSlice = upsert(OTHER_APP_ALLOW_REF_AR_DO);
+        application.processData(directSlice, (short) 0, (short) directSlice.length);
+
+        assertArrayEquals(
+                allRules(PERMISSIVE_ALLOW_REF_AR_DO, OTHER_APP_ALLOW_REF_AR_DO),
+                getAllRules());
+    }
+
+    @Test
+    void authenticatedCallbackFullApduFramingWorksInsideCallerOwnedTransaction() {
+        JCSystem.beginTransaction();
+        try {
+            byte[] apdu1 = storeCommand(0x80, upsert(PERMISSIVE_ALLOW_REF_AR_DO));
+            byte[] apdu2 = storeCommand(0x84, upsert(OTHER_APP_ALLOW_REF_AR_DO));
+            application.processData(apdu1, (short) 0, (short) apdu1.length);
+            application.processData(apdu2, (short) 0, (short) apdu2.length);
+            assertEquals(1, JCSystem.getTransactionDepth());
+            JCSystem.commitTransaction();
+        } finally {
+            abortOpenTransaction();
+        }
+
+        assertArrayEquals(
+                allRules(PERMISSIVE_ALLOW_REF_AR_DO, OTHER_APP_ALLOW_REF_AR_DO),
+                getAllRules());
+    }
+
+    @Test
+    void authenticatedCallbackRejectsMalformedAndTruncatedFullApduHeadersWithoutMutation() {
+        personalize(PERMISSIVE_ALLOW_REF_AR_DO);
+        byte[] validCommand = upsert(OTHER_APP_ALLOW_REF_AR_DO);
+
+        // Truncated headers (< 5 bytes) for both 0x80 and 0x84.
+        assertProcessDataRejectedWithoutMutation(hex("80"), 0x6700);
+        assertProcessDataRejectedWithoutMutation(hex("80E2"), 0x6700);
+        assertProcessDataRejectedWithoutMutation(hex("80E290"), 0x6700);
+        assertProcessDataRejectedWithoutMutation(hex("80E29000"), 0x6700);
+        assertProcessDataRejectedWithoutMutation(hex("84E29000"), 0x6700);
+
+        // Empty Lc or header-only with non-zero Lc.
+        assertProcessDataRejectedWithoutMutation(hex("80E2900000"), 0x6700);
+        assertProcessDataRejectedWithoutMutation(hex("84E2900000"), 0x6700);
+        assertProcessDataRejectedWithoutMutation(hex("80E2900002"), 0x6700);
+
+        // Wrong INS.
+        assertProcessDataRejectedWithoutMutation(
+                concat(hex("80CA9000"), concat(new byte[] {(byte) validCommand.length}, validCommand)),
+                0x6D00);
+        assertProcessDataRejectedWithoutMutation(
+                concat(hex("84E69000"), concat(new byte[] {(byte) validCommand.length}, validCommand)),
+                0x6D00);
+
+        // Wrong P1 (non-last block 0x10, non-BER-TLV 0x80, encrypted 0xF0) and wrong P2 (!= 0x00).
+        assertProcessDataRejectedWithoutMutation(
+                concat(hex("80E21000"), concat(new byte[] {(byte) validCommand.length}, validCommand)),
+                0x6A86);
+        assertProcessDataRejectedWithoutMutation(
+                concat(hex("80E28000"), concat(new byte[] {(byte) validCommand.length}, validCommand)),
+                0x6A86);
+        assertProcessDataRejectedWithoutMutation(
+                concat(hex("84E2F000"), concat(new byte[] {(byte) validCommand.length}, validCommand)),
+                0x6A86);
+        assertProcessDataRejectedWithoutMutation(
+                concat(hex("80E29001"), concat(new byte[] {(byte) validCommand.length}, validCommand)),
+                0x6A86);
+        assertProcessDataRejectedWithoutMutation(
+                concat(hex("84E29002"), concat(new byte[] {(byte) validCommand.length}, validCommand)),
+                0x6A86);
+
+        // Lc disagreement: trailing extra byte or truncated payload.
+        assertProcessDataRejectedWithoutMutation(
+                concat(storeCommand(0x80, validCommand), hex("00")), 0x6700);
+        byte[] overstatedLc = storeCommand(0x84, validCommand);
+        overstatedLc[4] = (byte) (validCommand.length + 1);
+        assertProcessDataRejectedWithoutMutation(overstatedLc, 0x6700);
+        byte[] understatedLc = storeCommand(0x80, validCommand);
+        understatedLc[4] = (byte) (validCommand.length - 1);
+        assertProcessDataRejectedWithoutMutation(understatedLc, 0x6700);
+
+        // Lc exceeding MAX_STORE_DATA_FIELD_LENGTH (0x80 = 128 > 0x7F).
+        byte[] oversizedBody = new byte[128];
+        Arrays.fill(oversizedBody, (byte) 0xF0);
+        byte[] oversizedApdu = concat(hex("80E2900080"), oversizedBody);
+        assertProcessDataRejectedWithoutMutation(oversizedApdu, 0x6700);
+
+        // Valid full-APDU header wrapping an unsupported command DO or a nested full APDU.
+        assertProcessDataRejectedWithoutMutation(storeCommand(0x80, hex("E200")), 0x6981);
+        assertProcessDataRejectedWithoutMutation(
+                storeCommand(0x80, storeCommand(0x80, deleteAll())), 0x6981);
+
+        // Non-GP CLA values must not be unwrapped.
+        assertProcessDataRejectedWithoutMutation(storeCommand(0x00, deleteAll()), 0x6981);
+        assertProcessDataRejectedWithoutMutation(storeCommand(0x90, deleteAll()), 0x6981);
+
+        // Null/out-of-range buffer arguments.
+        assertProcessDataBoundsRejectedWithoutMutation(null, (short) 0, (short) 1, 0x6700);
+        assertProcessDataBoundsRejectedWithoutMutation(
+                validCommand, (short) -1, (short) 1, 0x6700);
+        assertProcessDataBoundsRejectedWithoutMutation(
+                validCommand, (short) 0, (short) 0, 0x6700);
+        assertProcessDataBoundsRejectedWithoutMutation(
+                validCommand, (short) 1, (short) validCommand.length, 0x6700);
     }
 
     @Test
@@ -764,9 +910,13 @@ final class AraMAppletTest {
     }
 
     private static byte[] storeCommand(byte[] commandDo) {
+        return storeCommand(0x80, commandDo);
+    }
+
+    private static byte[] storeCommand(int cla, byte[] commandDo) {
         return concat(
-                hex("80E29000"),
-                concat(new byte[] {(byte) commandDo.length}, commandDo));
+                new byte[] {(byte) cla, (byte) 0xE2, (byte) 0x90, (byte) 0x00, (byte) commandDo.length},
+                commandDo);
     }
 
     private static byte[] refDoOf(byte[] refArDo) {
@@ -963,14 +1113,26 @@ final class AraMAppletTest {
     }
 
     private void assertWrongDataWithoutMutation(byte[] commandDo) {
+        assertProcessDataRejectedWithoutMutation(commandDo, 0x6A80);
+    }
+
+    private void assertProcessDataRejectedWithoutMutation(byte[] input, int expectedSw) {
+        assertProcessDataBoundsRejectedWithoutMutation(
+                input, (short) 0, (short) input.length, expectedSw);
+    }
+
+    private void assertProcessDataBoundsRejectedWithoutMutation(
+            byte[] input, short offset, short length, int expectedSw) {
         byte[] rulesBefore = getAllRules();
         byte[] refreshBefore = getRefreshTag();
         short revisionBefore = catalogRevision();
 
         ISOException rejected =
-                assertThrows(ISOException.class, () -> personalizeCommand(commandDo));
+                assertThrows(
+                        ISOException.class,
+                        () -> application.processData(input, offset, length));
 
-        assertEquals(0x6A80, rejected.getReason() & 0xFFFF);
+        assertEquals(expectedSw, rejected.getReason() & 0xFFFF);
         assertArrayEquals(rulesBefore, getAllRules());
         assertArrayEquals(refreshBefore, getRefreshTag());
         assertEquals(revisionBefore, catalogRevision());
