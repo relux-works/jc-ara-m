@@ -140,12 +140,13 @@ refuse a desired rule with a zero-length AID whose `AR-DO` grants anything
 `--allow-catch-all` is passed. A catch-all *deny* (`D0 01 00`) needs no flag,
 and an already-installed catch-all can always be diffed away without one.
 
-The execution path opens one authenticated `gp-t0-helper secure-apdu` session,
-enters `INSTALL [for personalization]`, and sends the deterministic N-command
-manifest. If the process or transport fails, the command reports unknown state;
-rerunning always re-reads `FF40`/`FF60` and recomputes the remaining diff. It
-never replays an assumed suffix. Final readback must equal the normalized
-desired set exactly.
+For each planned mutation, the execution path opens an authenticated
+`gp-t0-helper secure-apdu` session, enters `INSTALL [for personalization]`, and
+sends exactly one `STORE DATA`. This lets the Security Domain establish a fresh
+personalization flow before every last-block command. If a process or transport
+fails, the command reports unknown state; rerunning always re-reads
+`FF40`/`FF60` and recomputes the remaining diff. It never replays an assumed
+suffix. Final readback must equal the normalized desired set exactly.
 
 ## v0.1.1 migration controls
 
@@ -289,9 +290,11 @@ empty `F1 00` retry are idempotent and leave refresh/revision unchanged.
 ## Authenticated STORE DATA provisioning APDUs
 
 `STORE DATA` carries one complete `F0` upsert or `F1` delete command.
-`P1=90` means the last BER-TLV-formatted block is present, and `P2=00` is block
-zero. This implementation accepts one complete short-APDU block; the supported
-rule forms are far below that limit.
+The low seven bits of `P1` must equal `0x10`; `P1=10` is an intermediate block
+and `P1=90` is the last block. `P2` carries the block number and any value is
+accepted. Encrypted block flags are refused with `6A86`. This implementation
+accepts one complete short-APDU block; the supported rule forms are far below
+that limit.
 
 The command buffer for the phase-1 permissive HelloApplet rule is:
 
@@ -314,7 +317,8 @@ As one hex string:
 
 Send these two APDUs in one authenticated `gp-t0-helper secure-apdu` Security
 Domain session. The first enters personalization for this ARA-M instance; the
-second is the exact STORE DATA command above:
+second is the exact STORE DATA command above. Repeat the first APDU before each
+additional STORE DATA mutation:
 
 ```text
 80E620000F000009A00000015141434C00000000
@@ -673,7 +677,7 @@ Java Card converter and CAP verifier.
 ## Tools
 
 - Go (`host/`) — builds and tests the desired-state provisioner and migration
-  controls. Run `go test ./...`, `go vet ./...`, and
+  controls. Run `go test -race ./...`, `go vet ./...`, and
   `go build ./cmd/aram-provisioner` from `host/`; normal Go build/test outputs
   stay in the Go cache, while an explicit `-o` output should go under `.temp/`.
 - `jc-harness` — forced-T=0 read-only `SELECT`/`FF40`/`FF60`/`DF20` catalog
@@ -686,10 +690,10 @@ Java Card converter and CAP verifier.
   public-key verification inputs. Generated release/rollback/canary assets and
   task evidence belong under task-scoped `.temp/`, not in git.
 
-- Gradle wrapper (`jc/gradlew`) — compiles the applet against jCardSim and runs
+- Gradle wrapper (`jc/gradlew`) — compiles the applet against jCardSim, runs
   JUnit 5 tests, and resolves the GlobalPlatform Java Card API used by the CAP
-  converter. Run `./gradlew clean test --no-daemon` from `jc/`; output goes to
-  `jc/build/`.
+  converter. Run `./gradlew test --no-daemon` or `./gradlew check --no-daemon`
+  from `jc/`; output goes to `jc/build/`.
 - jCardSim (`com.klinec:jcardsim:3.0.5.9`) — simulator used by
   `AraMAppletTest`; Gradle resolves it from Maven Central.
 - Personalization fuzz harness (`AraMPersonalizationFuzzTest`) — property/fuzz
@@ -710,8 +714,7 @@ Java Card converter and CAP verifier.
 - PlantUML (`diagrams/**/*.puml`) — validates and renders the multi-rule
   lifecycle views. Run
   `plantuml -checkonly diagrams/plantuml/sequence/*.puml diagrams/plantuml/state/*.puml`
-  from the repository root; optional review renders go under
-  `.temp/TASK-260719-3r17pa/plantuml/`.
+  from the repository root; optional review renders go under `.temp/diagrams/`.
 
 ## References
 

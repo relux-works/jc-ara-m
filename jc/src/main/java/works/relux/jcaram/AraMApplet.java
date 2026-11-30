@@ -303,9 +303,9 @@ final class AraMApplet {
 
         boolean ownsTransaction = JCSystem.getTransactionDepth() == (byte) 0;
         if (ownsTransaction) {
+            ensureCommitCapacity(publicationCommitBytes);
             stageInactiveRecordNonAtomic(
                     candidateIndex, input, refArDoOffset, refArDoLength);
-            ensureCommitCapacity(publicationCommitBytes);
             publishMetadata(nextRevision, true);
             return;
         }

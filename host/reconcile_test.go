@@ -135,6 +135,7 @@ func TestReconcileRefusesCatchAllGrantWithoutOptInAndNeverCallsSink(t *testing.T
 	}
 }
 
+// This proves interruption leaves a committed prefix, sink calls contain one mutation, and re-diff resumes the suffix.
 func TestReconcileResumesByRereadAndRediffAfterInterruption(t *testing.T) {
 	state := newMemoryCatalog()
 	desired := []Rule{
@@ -151,6 +152,9 @@ func TestReconcileResumesByRereadAndRediffAfterInterruption(t *testing.T) {
 	if got := len(state.rules); got != 1 {
 		t.Fatalf("committed prefix size = %d, want 1", got)
 	}
+	if mutator.calls != 2 || !reflect.DeepEqual(mutator.batchSizes, []int{1, 1}) {
+		t.Fatalf("first sink calls=%d batch sizes=%v, want 2 calls of one mutation", mutator.calls, mutator.batchSizes)
+	}
 
 	mutator.failAfter = -1
 	result, err := reconciler.Reconcile(context.Background(), desired, 16, true)
@@ -162,6 +166,9 @@ func TestReconcileResumesByRereadAndRediffAfterInterruption(t *testing.T) {
 	}
 	if got := len(result.Plan.Mutations); got != 2 {
 		t.Fatalf("remaining mutation count = %d, want 2", got)
+	}
+	if mutator.calls != 4 || !reflect.DeepEqual(mutator.batchSizes, []int{1, 1, 1, 1}) {
+		t.Fatalf("all sink calls=%d batch sizes=%v, want four calls of one mutation", mutator.calls, mutator.batchSizes)
 	}
 }
 
@@ -205,17 +212,23 @@ func (m *memoryCatalog) ReadCatalog(context.Context) (CatalogSnapshot, error) {
 }
 
 type interruptingMutator struct {
-	state     *memoryCatalog
-	failAfter int
-	calls     int
+	state      *memoryCatalog
+	failAfter  int
+	calls      int
+	batchSizes []int
 }
 
 func (m *interruptingMutator) Apply(_ context.Context, mutations []Mutation) error {
+	callIndex := m.calls
 	m.calls++
-	for i, mutation := range mutations {
-		if m.failAfter >= 0 && i == m.failAfter {
-			return errors.New("simulated transport interruption")
-		}
+	m.batchSizes = append(m.batchSizes, len(mutations))
+	if m.failAfter >= 0 && callIndex == m.failAfter {
+		return errors.New("simulated transport interruption")
+	}
+	if len(mutations) != 1 {
+		return errors.New("expected one mutation per sink call")
+	}
+	for _, mutation := range mutations {
 		if err := applyMutationToMemory(m.state, mutation); err != nil {
 			return err
 		}

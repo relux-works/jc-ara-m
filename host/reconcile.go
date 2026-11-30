@@ -213,6 +213,8 @@ type CatalogSource interface {
 	ReadCatalog(context.Context) (CatalogSnapshot, error)
 }
 
+// MutationSink applies ordered mutations; Reconciler passes one mutation per call so each
+// transport operation can establish its own required personalization context.
 type MutationSink interface {
 	Apply(context.Context, []Mutation) error
 }
@@ -249,8 +251,15 @@ func (r Reconciler) Reconcile(ctx context.Context, desired []Rule, capacity int,
 			return result, errors.New("authenticated mutation sink is required for execution")
 		}
 		result.Executed = true
-		if err := r.Sink.Apply(ctx, plan.Mutations); err != nil {
-			return result, fmt.Errorf("authenticated mutation manifest interrupted; state is unknown, re-run to re-read/re-diff: %w", err)
+		for i, mutation := range plan.Mutations {
+			if err := r.Sink.Apply(ctx, []Mutation{mutation}); err != nil {
+				return result, fmt.Errorf(
+					"authenticated mutation %d of %d interrupted; state is unknown, re-run to re-read/re-diff: %w",
+					i+1,
+					len(plan.Mutations),
+					err,
+				)
+			}
 		}
 	}
 	readback, err := r.Source.ReadCatalog(ctx)

@@ -238,13 +238,13 @@ func (s GPHelperSink) Apply(ctx context.Context, mutations []Mutation) error {
 		s.Credentials.KeyVersion,
 		s.Credentials.SCP,
 		s.Credentials.I,
-		hexUpperBytes(personalization),
 	}
+	personalizationHex := hexUpperBytes(personalization)
 	for _, mutation := range mutations {
 		if len(mutation.APDU) == 0 {
 			return errors.New("mutation is missing its STORE DATA APDU")
 		}
-		args = append(args, hexUpperBytes(mutation.APDU))
+		args = append(args, personalizationHex, hexUpperBytes(mutation.APDU))
 	}
 	if _, err := s.Runner.Run(ctx, s.Binary, args...); err != nil {
 		return errors.New("gp-t0-helper authenticated secure-apdu manifest failed")

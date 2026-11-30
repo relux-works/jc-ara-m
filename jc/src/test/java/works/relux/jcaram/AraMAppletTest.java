@@ -480,6 +480,32 @@ final class AraMAppletTest {
         assertArrayEquals(hex("FF4000"), getAllRules());
     }
 
+    // This proves every requested CLA byte range, both BER-TLV P1 flags, and all P2 values are
+    // accepted by full-APDU framing while repeat upserts remain idempotent.
+    @Test
+    void authenticatedCallbackAcceptsEveryGlobalPlatformClaRangeAndBlockFlag() {
+        byte[] commandDo = upsert(PERMISSIVE_ALLOW_REF_AR_DO);
+        int[][] claRanges = {{0x80, 0x8F}, {0xC0, 0xCF}, {0xE0, 0xEF}};
+
+        for (int[] range : claRanges) {
+            for (int cla = range[0]; cla <= range[1]; cla++) {
+                byte[] fullApdu = storeCommand(cla, 0x90, cla & 0xFF, commandDo);
+                application.processData(fullApdu, (short) 0, (short) fullApdu.length);
+            }
+        }
+
+        byte[] refreshAfterFirstUpsert = getRefreshTag();
+        for (int p1 : new int[] {0x10, 0x90}) {
+            for (int p2 = 0; p2 <= 0xFF; p2++) {
+                byte[] fullApdu = storeCommand(0x84, p1, p2, commandDo);
+                application.processData(fullApdu, (short) 0, (short) fullApdu.length);
+            }
+        }
+
+        assertArrayEquals(allRules(PERMISSIVE_ALLOW_REF_AR_DO), getAllRules());
+        assertArrayEquals(refreshAfterFirstUpsert, getRefreshTag());
+    }
+
     @Test
     void authenticatedCallbackAcceptsMaxRulePayloadInsideFullApduFraming() {
         // 96-byte REF-AR-DO + 2-byte F0 header = 98-byte Lc (103-byte full APDU).
@@ -530,6 +556,7 @@ final class AraMAppletTest {
                 getAllRules());
     }
 
+    // This proves malformed full-APDU headers return their specified status and preserve live state.
     @Test
     void authenticatedCallbackRejectsMalformedAndTruncatedFullApduHeadersWithoutMutation() {
         personalize(PERMISSIVE_ALLOW_REF_AR_DO);
@@ -547,34 +574,32 @@ final class AraMAppletTest {
         assertProcessDataRejectedWithoutMutation(hex("84E2900000"), 0x6700);
         assertProcessDataRejectedWithoutMutation(hex("80E2900002"), 0x6700);
 
-        // Wrong INS.
+        // A non-STORE DATA command does not enter full-APDU framing and is rejected as unsupported data.
         assertProcessDataRejectedWithoutMutation(
                 concat(hex("80CA9000"), concat(new byte[] {(byte) validCommand.length}, validCommand)),
-                0x6D00);
+                0x6981);
         assertProcessDataRejectedWithoutMutation(
                 concat(hex("84E69000"), concat(new byte[] {(byte) validCommand.length}, validCommand)),
-                0x6D00);
+                0x6981);
 
-        // Wrong P1 (non-last block 0x10, non-BER-TLV 0x80, encrypted 0xF0) and wrong P2 (!= 0x00).
-        assertProcessDataRejectedWithoutMutation(
-                concat(hex("80E21000"), concat(new byte[] {(byte) validCommand.length}, validCommand)),
-                0x6A86);
+        // P1 values outside the BER-TLV block flag and encrypted flag bits are refused.
         assertProcessDataRejectedWithoutMutation(
                 concat(hex("80E28000"), concat(new byte[] {(byte) validCommand.length}, validCommand)),
                 0x6A86);
         assertProcessDataRejectedWithoutMutation(
-                concat(hex("84E2F000"), concat(new byte[] {(byte) validCommand.length}, validCommand)),
+                concat(hex("80E270FF"), concat(new byte[] {(byte) validCommand.length}, validCommand)),
                 0x6A86);
         assertProcessDataRejectedWithoutMutation(
-                concat(hex("80E29001"), concat(new byte[] {(byte) validCommand.length}, validCommand)),
-                0x6A86);
+                storeCommand(0xC0, 0x80, 0xFF, validCommand), 0x6A86);
         assertProcessDataRejectedWithoutMutation(
-                concat(hex("84E29002"), concat(new byte[] {(byte) validCommand.length}, validCommand)),
-                0x6A86);
+                storeCommand(0xE0, 0x70, 0xA5, validCommand), 0x6A86);
+        assertProcessDataRejectedWithoutMutation(hex("C0E2900000"), 0x6700);
 
         // Lc disagreement: trailing extra byte or truncated payload.
         assertProcessDataRejectedWithoutMutation(
                 concat(storeCommand(0x80, validCommand), hex("00")), 0x6700);
+        assertProcessDataRejectedWithoutMutation(
+                concat(storeCommand(0xE0, validCommand), hex("00")), 0x6700);
         byte[] overstatedLc = storeCommand(0x84, validCommand);
         overstatedLc[4] = (byte) (validCommand.length + 1);
         assertProcessDataRejectedWithoutMutation(overstatedLc, 0x6700);
@@ -587,6 +612,8 @@ final class AraMAppletTest {
         Arrays.fill(oversizedBody, (byte) 0xF0);
         byte[] oversizedApdu = concat(hex("80E2900080"), oversizedBody);
         assertProcessDataRejectedWithoutMutation(oversizedApdu, 0x6700);
+        byte[] oversizedExtendedApdu = concat(hex("C0E2900080"), oversizedBody);
+        assertProcessDataRejectedWithoutMutation(oversizedExtendedApdu, 0x6700);
 
         // Valid full-APDU header wrapping an unsupported command DO or a nested full APDU.
         assertProcessDataRejectedWithoutMutation(storeCommand(0x80, hex("E200")), 0x6981);
@@ -914,8 +941,18 @@ final class AraMAppletTest {
     }
 
     private static byte[] storeCommand(int cla, byte[] commandDo) {
+        return storeCommand(cla, 0x90, 0x00, commandDo);
+    }
+
+    private static byte[] storeCommand(int cla, int p1, int p2, byte[] commandDo) {
         return concat(
-                new byte[] {(byte) cla, (byte) 0xE2, (byte) 0x90, (byte) 0x00, (byte) commandDo.length},
+                new byte[] {
+                    (byte) cla,
+                    (byte) 0xE2,
+                    (byte) p1,
+                    (byte) p2,
+                    (byte) commandDo.length
+                },
                 commandDo);
     }
 

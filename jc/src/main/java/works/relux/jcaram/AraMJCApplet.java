@@ -9,8 +9,11 @@ import org.globalplatform.Application;
 /** Java Card APDU adapter for the bounded ARA-M implementation. */
 public final class AraMJCApplet extends Applet implements Application {
 
-    private static final byte CLA_GP_STORE_DATA_PLAIN = (byte) 0x80;
-    private static final byte CLA_GP_STORE_DATA_SECURE = (byte) 0x84;
+    private static final byte CLA_GP_BASIC_CHANNEL_MASK = (byte) 0xF0;
+    private static final byte CLA_GP_BASIC_CHANNEL_VALUE = (byte) 0x80;
+    // The D0 mask selects C0..CF and E0..EF, excluding D0..DF and F0..FF.
+    private static final byte CLA_GP_EXTENDED_CHANNEL_MASK = (byte) 0xD0;
+    private static final byte CLA_GP_EXTENDED_CHANNEL_VALUE = (byte) 0xC0;
 
     private static final byte INS_GET_DATA = (byte) 0xCA;
     private static final byte INS_STORE_DATA = (byte) 0xE2;
@@ -21,8 +24,7 @@ public final class AraMJCApplet extends Applet implements Application {
     private static final byte P1_GET_REFRESH_TAG = (byte) 0xDF;
     private static final byte P2_GET_REFRESH_TAG = (byte) 0x20;
 
-    private static final byte P1_STORE_LAST_BER_TLV_BLOCK = (byte) 0x90;
-    private static final byte P2_STORE_FIRST_BLOCK = (byte) 0x00;
+    private static final byte P1_STORE_BER_TLV_BLOCK_NUMBER = (byte) 0x10;
 
     private static final short MAX_RESPONSE_LENGTH = (short) 256;
 
@@ -188,11 +190,13 @@ public final class AraMJCApplet extends Applet implements Application {
      * <p>Real GlobalPlatform Security Domains deliver {@code Application.processData} in one of
      * two mutually unambiguous layouts:
      * <ul>
-     *   <li><b>Full STORE DATA APDU (GP 2.1.1 / 2.2, observed on NovaCard rev-1 COS):</b>
-     *       {@code [offset, offset + length)} starts with {@code CLA} ({@code 0x80} or
-     *       {@code 0x84}), followed by {@code INS=0xE2}, {@code P1=0x90}, {@code P2=0x00},
-     *       {@code Lc} ({@code 1..0x7F}), and exactly {@code Lc} bytes of command DO
-     *       ({@code F0}/{@code F1}). The 5-byte header is validated strictly and stripped once.
+     *   <li><b>Full STORE DATA APDU (GP 2.1.1 / 2.2):</b>
+     *       {@code [offset, offset + length)} starts with a GlobalPlatform logical-channel
+     *       {@code CLA}, followed by {@code INS=0xE2}, a BER-TLV block flag whose low seven
+     *       bits equal {@code 0x10}, any {@code P2} block number, {@code Lc} ({@code 1..0x7F}),
+     *       and exactly {@code Lc} bytes of command DO ({@code F0}/{@code F1}).
+     *       Encrypted block flags are refused. The 5-byte header is validated strictly and
+     *       stripped once.
      *   <li><b>Direct command data field (GP 2.3 / CARD#5 rev-0 COS):</b>
      *       {@code [offset, offset + length)} starts directly at the command DO
      *       ({@code F0}/{@code F1}) with {@code length} equal to {@code Lc} ({@code 1..0x7F}),
@@ -221,15 +225,15 @@ public final class AraMJCApplet extends Applet implements Application {
         short payloadOffset = offset;
         short payloadLength = length;
         byte firstByte = data[offset];
-        if (firstByte == CLA_GP_STORE_DATA_PLAIN || firstByte == CLA_GP_STORE_DATA_SECURE) {
+        if (isGlobalPlatformStoreDataApdu(data, offset, length)) {
             if (length < ISO7816.OFFSET_CDATA) {
                 ISOException.throwIt(ISO7816.SW_WRONG_LENGTH);
             }
             if (data[(short) (offset + ISO7816.OFFSET_INS)] != INS_STORE_DATA) {
                 ISOException.throwIt(ISO7816.SW_INS_NOT_SUPPORTED);
             }
-            if (data[(short) (offset + ISO7816.OFFSET_P1)] != P1_STORE_LAST_BER_TLV_BLOCK
-                    || data[(short) (offset + ISO7816.OFFSET_P2)] != P2_STORE_FIRST_BLOCK) {
+            if ((data[(short) (offset + ISO7816.OFFSET_P1)] & (byte) 0x7F)
+                    != P1_STORE_BER_TLV_BLOCK_NUMBER) {
                 ISOException.throwIt(ISO7816.SW_INCORRECT_P1P2);
             }
             short lc = (short) (data[(short) (offset + ISO7816.OFFSET_LC)] & (short) 0x00FF);
@@ -247,6 +251,46 @@ public final class AraMJCApplet extends Applet implements Application {
         logic.store(data, payloadOffset, payloadLength);
     }
 
+    private static boolean isGlobalPlatformStoreDataCla(byte cla) {
+        return (byte) (cla & CLA_GP_BASIC_CHANNEL_MASK) == CLA_GP_BASIC_CHANNEL_VALUE
+                || (byte) (cla & CLA_GP_EXTENDED_CHANNEL_MASK)
+                        == CLA_GP_EXTENDED_CHANNEL_VALUE;
+    }
+
+    private static boolean isGlobalPlatformStoreDataApdu(
+            byte[] data, short offset, short length) {
+        byte cla = data[offset];
+        if (!isGlobalPlatformStoreDataCla(cla)) {
+            return false;
+        }
+        if (length < ISO7816.OFFSET_CDATA) {
+            return (length == (short) 1
+                            && (byte) (cla & CLA_GP_BASIC_CHANNEL_MASK)
+                                    == CLA_GP_BASIC_CHANNEL_VALUE)
+                    || (length > ISO7816.OFFSET_INS
+                            && data[(short) (offset + ISO7816.OFFSET_INS)] == INS_STORE_DATA);
+        }
+        if (data[(short) (offset + ISO7816.OFFSET_INS)] != INS_STORE_DATA) {
+            return false;
+        }
+        if ((byte) (cla & CLA_GP_BASIC_CHANNEL_MASK) == CLA_GP_BASIC_CHANNEL_VALUE) {
+            return true;
+        }
+
+        byte p1 = data[(short) (offset + ISO7816.OFFSET_P1)];
+        short p1BlockFlags = (short) (p1 & (byte) 0x7F);
+        short lc = (short) (data[(short) (offset + ISO7816.OFFSET_LC)] & (short) 0x00FF);
+        short expectedLength = (short) (ISO7816.OFFSET_CDATA + lc);
+
+        // E0..EF can also occur at the start of malformed data-field input. Require an
+        // extended-channel header shape before unwrapping it as a full STORE DATA APDU.
+        return lc <= MAX_STORE_DATA_FIELD_LENGTH
+                || expectedLength == length
+                || p1BlockFlags == P1_STORE_BER_TLV_BLOCK_NUMBER
+                || p1BlockFlags == (short) 0x60
+                || p1BlockFlags == (short) 0x70;
+    }
+
     private void processGetData(APDU apdu, byte[] buffer) {
         byte p1 = buffer[ISO7816.OFFSET_P1];
         byte p2 = buffer[ISO7816.OFFSET_P2];
@@ -254,7 +298,7 @@ public final class AraMJCApplet extends Applet implements Application {
             ISOException.throwIt(ISO7816.SW_INCORRECT_P1P2);
         }
 
-        short maximumLength = apdu.setOutgoingNoChaining();
+        short maximumLength = apdu.setOutgoing();
         if (maximumLength > MAX_RESPONSE_LENGTH) {
             maximumLength = MAX_RESPONSE_LENGTH;
         }
